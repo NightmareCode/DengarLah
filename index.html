@@ -53,16 +53,19 @@
         <section class="setup-banner" id="setup-banner">
           <div class="setup-banner-copy">
             <h2>Ready to play your 388 songs?</h2>
-            <p>Load your <strong>MusicsMuhd</strong> MP3 folder directly from this device, or connect your private Stream URL (Laptop server / Cloudflare R2) to play anywhere with lock-screen background playback.</p>
+            <p>Connect your <strong>Google Drive</strong> folder, paste a private Stream URL (Cloudflare R2 / Laptop server), or load your local <strong>MusicsMuhd</strong> MP3s directly — all with lock-screen background playback.</p>
           </div>
           <div class="setup-banner-actions">
-            <button class="btn primary" id="banner-load-files" type="button">
+            <button class="btn primary" id="banner-connect-gdrive" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 19h20L12 2z"/><path d="M7.5 14h9"/></svg>
+              Connect Google Drive
+            </button>
+            <button class="btn secondary" id="banner-load-files" type="button">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               Load MP3s / Folder
             </button>
-            <button class="btn secondary" id="banner-connect-url" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-              Connect Stream URL
+            <button class="btn ghost" id="banner-connect-url" type="button">
+              Stream URL
             </button>
           </div>
         </section>
@@ -250,12 +253,52 @@
       </div>
 
       <div class="modal-tabs">
-        <button class="modal-tab active" data-tab="stream" type="button">Private Stream URL</button>
-        <button class="modal-tab" data-tab="local" type="button">Local MP3s / Offline</button>
+        <button class="modal-tab active" data-tab="gdrive" type="button">Google Drive</button>
+        <button class="modal-tab" data-tab="stream" type="button">Stream URL</button>
+        <button class="modal-tab" data-tab="local" type="button">Local / Offline</button>
       </div>
 
-      <!-- TAB 1: PRIVATE STREAM URL -->
-      <div class="modal-pane" id="pane-stream">
+      <!-- TAB 1: GOOGLE DRIVE FOLDER -->
+      <div class="modal-pane" id="pane-gdrive">
+        <p class="modal-desc">
+          Upload your <strong>MusicsMuhd</strong> folder to Google Drive, share it as <em>Anyone with the link (Viewer)</em>, and paste the folder link + a free Google Drive API key below. Streams all 388 songs on any device with background &amp; lock-screen playback.
+        </p>
+
+        <label class="field-label" for="gdrive-folder-input">Google Drive Folder Link or Folder ID</label>
+        <input type="text" id="gdrive-folder-input" class="text-input" placeholder="https://drive.google.com/drive/folders/1AbC..." />
+
+        <label class="field-label" for="gdrive-key-input">Google Drive API Key (free, no card needed)</label>
+        <input type="password" id="gdrive-key-input" class="text-input" placeholder="AIzaSy..." autocomplete="off" />
+
+        <details class="help-accordion">
+          <summary>How to get a free Google Drive API key (2 min)</summary>
+          <ol>
+            <li>Go to <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console → Google Drive API</a> and click <strong>Enable</strong>.</li>
+            <li>Open <strong>Credentials → Create Credentials → API Key</strong>.</li>
+            <li><em>(Recommended)</em> Click the key → restrict API to <strong>Google Drive API</strong> and HTTP referrer to <code>https://nightmarecode.github.io/*</code>.</li>
+            <li>Paste the key above and click <strong>Connect Drive</strong>!</li>
+          </ol>
+        </details>
+
+        <div class="modal-btn-row">
+          <button class="btn primary" id="btn-save-gdrive" type="button">Connect Drive</button>
+          <button class="btn secondary hidden" id="btn-resync-gdrive" type="button">Refresh List</button>
+          <button class="btn ghost" id="btn-clear-gdrive" type="button">Disconnect</button>
+        </div>
+
+        <div id="gdrive-status" class="muted-small" style="margin-top:10px;"></div>
+
+        <div class="share-box hidden" id="gdrive-share-box">
+          <label class="field-label">1-Tap Mobile Link (open on your phone to auto-connect)</label>
+          <div class="share-input-row">
+            <input type="text" id="gdrive-share-input" class="text-input" readonly />
+            <button class="btn secondary" id="btn-copy-gdrive-share" type="button">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: PRIVATE STREAM URL -->
+      <div class="modal-pane hidden" id="pane-stream">
         <p class="modal-desc">
           Point DengarLah to your own audio host — a <strong>Cloudflare R2</strong> bucket (10 GB free) or the included <strong>Laptop Stream Server</strong> (<code>server/start-server.ps1</code>) over Wi-Fi or Cloudflare Tunnel.
         </p>

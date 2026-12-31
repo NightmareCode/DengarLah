@@ -16,7 +16,13 @@ A sleek, mobile-first **Progressive Web App (PWA)** music player built for the *
 
 ## How to Play Your Songs on Any Device
 
-### Option A: Stream from Cloudflare R2 (Best — plays even when your laptop is off)
+### Option A: Stream Directly from Google Drive (Great with Google One / Pro!)
+1. Upload your `MusicsMuhd` folder to Google Drive and share the folder as **Anyone with the link → Viewer**.
+2. Create a free Google Drive API Key at [Google Cloud Console](https://console.cloud.google.com/apis/library/drive.googleapis.com) (enable **Google Drive API**, create an API key, and optionally restrict it to `https://nightmarecode.github.io/*`).
+3. Open **DengarLah** → **Connect Audio → Google Drive**, paste your Folder Link + API Key, and click **Connect Drive**.
+4. Copy the generated **1-Tap Mobile Link** and open it on your phone!
+
+### Option B: Stream from Cloudflare R2 (10 GB free)
 1. Create a free [Cloudflare R2](https://dash.cloudflare.com/) bucket (10 GB free).
 2. Upload your `MusicsMuhd` MP3 files to the bucket root and enable public/custom domain access (e.g., `https://pub-xxxx.r2.dev`).
 3. Open **DengarLah** → **Connect Audio** → paste your bucket URL → **Save & Connect**.

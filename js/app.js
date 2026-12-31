@@ -28,6 +28,9 @@ const state = {
   favorites: new Set(),
   streamBaseUrl: '',
   streamToken: '',
+  gdriveFolderId: '',
+  gdriveApiKey: '',
+  gdriveFiles: new Map(),    // filename -> Google Drive fileId
   sessionFiles: new Map(),   // filename -> { file, objectUrl }
   offlineKeys: new Set(),    // filename keys stored in IndexedDB
   preloadedNext: null,       // { track, url, revokeAfter } for seamless iOS background auto-advance
@@ -82,6 +85,12 @@ const els = {
   miniProgressFill: document.getElementById('mini-progress-fill'),
   miniPlayPause: document.getElementById('mini-play-pause'),
   sourcesModal: document.getElementById('sources-modal'),
+  gdriveFolderInput: document.getElementById('gdrive-folder-input'),
+  gdriveKeyInput: document.getElementById('gdrive-key-input'),
+  gdriveStatus: document.getElementById('gdrive-status'),
+  gdriveShareBox: document.getElementById('gdrive-share-box'),
+  gdriveShareInput: document.getElementById('gdrive-share-input'),
+  btnResyncGdrive: document.getElementById('btn-resync-gdrive'),
   streamUrlInput: document.getElementById('stream-url-input'),
   streamTokenInput: document.getElementById('stream-token-input'),
   shareLinkBox: document.getElementById('share-link-box'),
@@ -115,10 +124,18 @@ function normalizeBaseUrl(raw) {
   return (raw || '').trim().replace(/\/+$/, '');
 }
 
+function extractDriveFolderId(raw) {
+  const s = (raw || '').trim();
+  const m = s.match(/\/folders\/([a-zA-Z0-9_-]{10,})/) || s.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (m) return m[1];
+  return /^[a-zA-Z0-9_-]{10,}$/.test(s) ? s : '';
+}
+
 function getTrackSourceType(track) {
   if (!track) return 'none';
   if (state.sessionFiles.has(track.filename)) return 'local';
   if (state.offlineKeys.has(track.filename)) return 'offline';
+  if (state.gdriveApiKey && state.gdriveFiles.has(track.filename)) return 'gdrive';
   if (state.streamBaseUrl && !track.isCustom) return 'stream';
   return 'none';
 }
@@ -128,6 +145,10 @@ function buildStreamUrl(track) {
   const encoded = encodeURIComponent(track.filename);
   const tokenParam = state.streamToken ? `?token=${encodeURIComponent(state.streamToken)}` : '';
   return `${base}/${encoded}${tokenParam}`;
+}
+
+function buildGdriveUrl(fileId) {
+  return `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&key=${encodeURIComponent(state.gdriveApiKey)}`;
 }
 
 async function resolveTrackUrl(track) {
@@ -143,10 +164,105 @@ async function resolveTrackUrl(track) {
       return { url: URL.createObjectURL(record.blob), srcType: 'offline', revokeOnSwap: true };
     }
   }
+  if (srcType === 'gdrive') {
+    const fileId = state.gdriveFiles.get(track.filename);
+    if (fileId) return { url: buildGdriveUrl(fileId), srcType: 'gdrive', revokeOnSwap: false };
+  }
   if (srcType === 'stream') {
     return { url: buildStreamUrl(track), srcType: 'stream', revokeOnSwap: false };
   }
   return null;
+}
+
+async function syncGoogleDriveFolder(folderId, apiKey, { silent = false } = {}) {
+  if (!folderId || !apiKey) return { ok: false, error: 'Missing Folder ID or API key' };
+  if (!silent) els.gdriveStatus.textContent = 'Scanning Google Drive folder…';
+
+  const allFiles = [];
+  let pageToken = '';
+  try {
+    do {
+      const q = `'${folderId}' in parents and trashed = false`;
+      const u = new URL('https://www.googleapis.com/drive/v3/files');
+      u.searchParams.set('q', q);
+      u.searchParams.set('fields', 'nextPageToken,files(id,name,mimeType,size)');
+      u.searchParams.set('pageSize', '1000');
+      u.searchParams.set('key', apiKey);
+      if (pageToken) u.searchParams.set('pageToken', pageToken);
+
+      const res = await fetch(u.toString());
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j && j.error && j.error.message) detail = j.error.message;
+        } catch {}
+        throw new Error(detail);
+      }
+      const data = await res.json();
+      if (Array.isArray(data.files)) allFiles.push(...data.files);
+      pageToken = data.nextPageToken || '';
+    } while (pageToken);
+  } catch (err) {
+    const msg = `Google Drive error: ${err.message}`;
+    if (!silent) {
+      els.gdriveStatus.textContent = msg;
+      showToast(msg, 4500);
+    }
+    return { ok: false, error: msg };
+  }
+
+  const audioFiles = allFiles.filter((f) =>
+    (f.mimeType && f.mimeType.startsWith('audio/')) || /\.(mp3|m4a|wav|ogg|flac|aac|opus)$/i.test(f.name || '')
+  );
+
+  const byExact = new Map(state.tracks.map((t) => [t.filename.toLowerCase(), t]));
+  const byNorm = new Map(state.tracks.map((t) => [normalizeKey(t.filename), t]));
+  const nextMap = new Map();
+  let matched = 0;
+  let added = 0;
+
+  for (const df of audioFiles) {
+    let target = byExact.get(df.name.toLowerCase()) || byNorm.get(normalizeKey(df.name));
+    if (target) {
+      matched++;
+    } else {
+      const parsed = parseFilenameMeta(df.name);
+      target = {
+        id: state.tracks.length + 1,
+        ytId: '',
+        title: parsed.title,
+        artist: parsed.artist,
+        duration: 0,
+        size: Number(df.size || 0),
+        filename: df.name,
+        artwork: '',
+        isCustom: true,
+        fromGdrive: true
+      };
+      state.tracks.push(target);
+      byExact.set(df.name.toLowerCase(), target);
+      added++;
+    }
+    nextMap.set(target.filename, df.id);
+  }
+
+  state.gdriveFolderId = folderId;
+  state.gdriveApiKey = apiKey;
+  state.gdriveFiles = nextMap;
+
+  saveSettings({
+    gdriveFolderId: folderId,
+    gdriveApiKey: apiKey,
+    gdriveFileMap: Object.fromEntries(nextMap)
+  });
+
+  els.gdriveStatus.textContent = `Connected: ${matched + added} songs ready from Google Drive.`;
+  els.btnResyncGdrive.classList.remove('hidden');
+  updateSourceStatusUI();
+  applyFilterAndSort();
+  rebuildQueue(state.currentTrack);
+  return { ok: true, count: matched + added };
 }
 
 // ---------------- MEDIA SESSION API (LOCK-SCREEN & BACKGROUND) ----------------
@@ -439,7 +555,7 @@ function updateNowPlayingUI(track, srcType) {
   els.timeDuration.textContent = formatTime(track.duration);
   document.title = `${track.title} — DengarLah`;
 
-  const labels = { local: 'Local File', offline: 'Offline Cache', stream: 'Streaming', none: 'Not loaded' };
+  const labels = { local: 'Local File', offline: 'Offline Cache', gdrive: 'Google Drive', stream: 'Streaming', none: 'Not loaded' };
   els.npSourceTag.textContent = labels[srcType] || 'Ready';
 
   const liked = state.favorites.has(track.filename);
@@ -461,7 +577,9 @@ function updateSourceStatusUI() {
   els.sourceDot.classList.toggle('online', connected);
   els.setupBanner.classList.toggle('hidden', connected);
 
-  if (state.streamBaseUrl && state.sessionFiles.size > 0) {
+  if (state.gdriveFiles.size > 0 && state.gdriveApiKey) {
+    els.sourceLabel.textContent = `Drive (${state.gdriveFiles.size})`;
+  } else if (state.streamBaseUrl && state.sessionFiles.size > 0) {
     els.sourceLabel.textContent = `Stream + ${state.sessionFiles.size} Local`;
   } else if (state.streamBaseUrl) {
     els.sourceLabel.textContent = 'Stream Connected';
@@ -477,15 +595,27 @@ function updateSourceStatusUI() {
 }
 
 function updateShareBox() {
-  if (!state.streamBaseUrl) {
+  if (state.streamBaseUrl) {
+    const u = new URL(window.location.href.split('?')[0]);
+    u.searchParams.set('src', state.streamBaseUrl);
+    if (state.streamToken) u.searchParams.set('token', state.streamToken);
+    els.shareLinkInput.value = u.href;
+    els.shareLinkBox.classList.remove('hidden');
+  } else {
     els.shareLinkBox.classList.add('hidden');
-    return;
   }
-  const u = new URL(window.location.href.split('?')[0]);
-  u.searchParams.set('src', state.streamBaseUrl);
-  if (state.streamToken) u.searchParams.set('token', state.streamToken);
-  els.shareLinkInput.value = u.href;
-  els.shareLinkBox.classList.remove('hidden');
+
+  if (state.gdriveFolderId && state.gdriveApiKey) {
+    const u = new URL(window.location.href.split('?')[0]);
+    u.searchParams.set('gdrive', state.gdriveFolderId);
+    u.searchParams.set('gkey', state.gdriveApiKey);
+    els.gdriveShareInput.value = u.href;
+    els.gdriveShareBox.classList.remove('hidden');
+    els.btnResyncGdrive.classList.remove('hidden');
+  } else {
+    els.gdriveShareBox.classList.add('hidden');
+    els.btnResyncGdrive.classList.add('hidden');
+  }
 }
 
 function applyFilterAndSort() {
@@ -681,6 +811,14 @@ async function handleImportedFiles(fileList) {
 
   updateSourceStatusUI();
   applyFilterAndSort();
+
+  // Sync Google Drive folder if configured via 1-tap link or refresh silently in background
+  if (shouldSyncDriveNow) {
+    const res = await syncGoogleDriveFolder(state.gdriveFolderId, state.gdriveApiKey);
+    if (res.ok) showToast(`Google Drive connected! ${res.count} songs ready.`);
+  } else if (state.gdriveFolderId && state.gdriveApiKey) {
+    syncGoogleDriveFolder(state.gdriveFolderId, state.gdriveApiKey, { silent: true });
+  }
   rebuildQueue(state.currentTrack);
   await refreshOfflineStats();
   closeSourcesModal();
@@ -701,7 +839,7 @@ async function refreshOfflineStats() {
 }
 
 // ---------------- MODAL & SHEET ----------------
-function openSourcesModal(tab = 'stream') {
+function openSourcesModal(tab = 'gdrive') {
   els.sourcesModal.classList.remove('hidden');
   switchModalTab(tab);
   refreshOfflineStats();
@@ -715,6 +853,7 @@ function switchModalTab(tab) {
   document.querySelectorAll('.modal-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === tab);
   });
+  document.getElementById('pane-gdrive').classList.toggle('hidden', tab !== 'gdrive');
   document.getElementById('pane-stream').classList.toggle('hidden', tab !== 'stream');
   document.getElementById('pane-local').classList.toggle('hidden', tab !== 'local');
 }
@@ -802,7 +941,8 @@ audio.addEventListener('error', () => {
 // ---------------- EVENT BINDINGS ----------------
 function bindEvents() {
   // Header & Banner
-  document.getElementById('btn-open-sources').addEventListener('click', () => openSourcesModal('stream'));
+  document.getElementById('btn-open-sources').addEventListener('click', () => openSourcesModal('gdrive'));
+  document.getElementById('banner-connect-gdrive').addEventListener('click', () => openSourcesModal('gdrive'));
   document.getElementById('banner-connect-url').addEventListener('click', () => openSourcesModal('stream'));
   document.getElementById('banner-load-files').addEventListener('click', () => openSourcesModal('local'));
   document.getElementById('btn-close-sources').addEventListener('click', closeSourcesModal);
@@ -812,6 +952,54 @@ function bindEvents() {
 
   document.querySelectorAll('.modal-tab').forEach((btn) => {
     btn.addEventListener('click', () => switchModalTab(btn.dataset.tab));
+  });
+
+  // Google Drive connect / refresh / disconnect
+  document.getElementById('btn-save-gdrive').addEventListener('click', async () => {
+    const folderId = extractDriveFolderId(els.gdriveFolderInput.value);
+    const apiKey = els.gdriveKeyInput.value.trim();
+    if (!folderId) {
+      showToast('Paste a valid Google Drive folder URL or Folder ID');
+      return;
+    }
+    if (!apiKey) {
+      showToast('Enter your free Google Drive API Key');
+      return;
+    }
+    const res = await syncGoogleDriveFolder(folderId, apiKey);
+    if (res.ok) {
+      showToast(`Google Drive connected! ${res.count} songs ready to play.`);
+    }
+  });
+
+  els.btnResyncGdrive.addEventListener('click', async () => {
+    if (!state.gdriveFolderId || !state.gdriveApiKey) return;
+    const res = await syncGoogleDriveFolder(state.gdriveFolderId, state.gdriveApiKey);
+    if (res.ok) showToast(`Refreshed Google Drive (${res.count} songs)`);
+  });
+
+  document.getElementById('btn-clear-gdrive').addEventListener('click', () => {
+    state.gdriveFolderId = '';
+    state.gdriveApiKey = '';
+    state.gdriveFiles.clear();
+    els.gdriveFolderInput.value = '';
+    els.gdriveKeyInput.value = '';
+    els.gdriveStatus.textContent = '';
+    saveSettings({ gdriveFolderId: '', gdriveApiKey: '', gdriveFileMap: {} });
+    updateSourceStatusUI();
+    applyFilterAndSort();
+    showToast('Google Drive disconnected');
+  });
+
+  document.getElementById('btn-copy-gdrive-share').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(els.gdriveShareInput.value);
+      showToast('1-tap Google Drive mobile link copied!');
+    } catch {
+      els.gdriveShareInput.select();
+      document.execCommand('copy');
+      showToast('Link copied!');
+    }
   });
 
   // Stream URL save/disconnect
@@ -1032,17 +1220,32 @@ async function init() {
   }
   if (saved.streamBaseUrl) state.streamBaseUrl = saved.streamBaseUrl;
   if (saved.streamToken) state.streamToken = saved.streamToken;
+  if (saved.gdriveFolderId) state.gdriveFolderId = saved.gdriveFolderId;
+  if (saved.gdriveApiKey) state.gdriveApiKey = saved.gdriveApiKey;
+  if (saved.gdriveFileMap && typeof saved.gdriveFileMap === 'object') {
+    state.gdriveFiles = new Map(Object.entries(saved.gdriveFileMap));
+  }
 
-  // Check URL query params for 1-tap mobile connection (?src=...&token=...)
+  // Check URL query params for 1-tap mobile connection (?src=... or ?gdrive=...&gkey=...)
   const params = new URLSearchParams(window.location.search);
-  if (params.has('src')) {
+  let shouldSyncDriveNow = false;
+  if (params.has('gdrive') && params.has('gkey')) {
+    const fId = extractDriveFolderId(params.get('gdrive'));
+    const gKey = (params.get('gkey') || '').trim();
+    if (fId && gKey) {
+      state.gdriveFolderId = fId;
+      state.gdriveApiKey = gKey;
+      saveSettings({ gdriveFolderId: fId, gdriveApiKey: gKey });
+      shouldSyncDriveNow = true;
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  } else if (params.has('src')) {
     const srcUrl = normalizeBaseUrl(params.get('src'));
     const token = (params.get('token') || '').trim();
     if (/^https?:\/\//i.test(srcUrl)) {
       state.streamBaseUrl = srcUrl;
       state.streamToken = token;
       saveSettings({ streamBaseUrl: srcUrl, streamToken: token });
-      // Clean URL bar without reloading
       window.history.replaceState({}, '', window.location.pathname);
       showToast('Connected to your private audio stream!');
     }
@@ -1050,6 +1253,11 @@ async function init() {
 
   els.streamUrlInput.value = state.streamBaseUrl;
   els.streamTokenInput.value = state.streamToken;
+  els.gdriveFolderInput.value = state.gdriveFolderId;
+  els.gdriveKeyInput.value = state.gdriveApiKey;
+  if (state.gdriveFiles.size > 0) {
+    els.gdriveStatus.textContent = `Connected: ${state.gdriveFiles.size} songs ready from Google Drive.`;
+  }
   updateShuffleRepeatUI();
 
   // Load offline cached keys + custom tracks
@@ -1080,6 +1288,14 @@ async function init() {
 
   updateSourceStatusUI();
   applyFilterAndSort();
+
+  // Sync Google Drive folder if configured via 1-tap link or refresh silently in background
+  if (shouldSyncDriveNow) {
+    const res = await syncGoogleDriveFolder(state.gdriveFolderId, state.gdriveApiKey);
+    if (res.ok) showToast(`Google Drive connected! ${res.count} songs ready.`);
+  } else if (state.gdriveFolderId && state.gdriveApiKey) {
+    syncGoogleDriveFolder(state.gdriveFolderId, state.gdriveApiKey, { silent: true });
+  }
 
   // Restore last played track metadata (without auto-playing)
   const lastTrack = saved.lastFilename

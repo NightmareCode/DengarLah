@@ -957,7 +957,7 @@ html, body {
 
 .modal-tabs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 6px;
   background: rgba(255, 255, 255, 0.05);
   padding: 4px;
@@ -966,15 +966,43 @@ html, body {
 }
 
 .modal-tab {
-  padding: 9px 10px;
+  padding: 9px 6px;
   border: none;
   border-radius: 9px;
   background: transparent;
   color: var(--text-muted);
   font-family: inherit;
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 700;
   cursor: pointer;
+  white-space: nowrap;
+}
+
+.help-accordion {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: #cbd5e1;
+}
+
+.help-accordion summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--accent-3);
+}
+
+.help-accordion ol {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.55;
+}
+
+.help-accordion a {
+  color: #93c5fd;
+  text-decoration: underline;
 }
 
 .modal-tab.active {
