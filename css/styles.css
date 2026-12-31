@@ -866,6 +866,12 @@ html, body {
   max-width: 170px;
 }
 
+/* On mobile/touch devices, hardware & Bluetooth/CarPlay buttons control OS volume directly */
+@media (max-width: 919px) and (pointer: coarse) {
+  .volume-wrap { display: none; }
+  .extras-row { justify-content: center; }
+}
+
 .bg-playback-badge {
   display: flex;
   align-items: center;

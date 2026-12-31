@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dengarlah-v3';
+const CACHE_NAME = 'dengarlah-v4';
 const APP_SHELL = [
   './',
   './index.html',

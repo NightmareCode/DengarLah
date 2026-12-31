@@ -20,8 +20,8 @@
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
 <body>
-  <!-- Single persistent audio element for uninterrupted iOS & Android background playback -->
-  <audio id="audio-player" preload="auto" playsinline></audio>
+  <!-- Single persistent audio element for uninterrupted iOS, Android, Bluetooth & CarPlay playback -->
+  <audio id="audio-player" preload="auto" playsinline webkit-playsinline x-webkit-airplay="allow"></audio>
 
   <div class="ambient-bg" id="ambient-bg" aria-hidden="true"></div>
 
@@ -202,7 +202,7 @@
 
           <div class="bg-playback-badge">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <span>Lock-screen &amp; background playback enabled (Media Session API)</span>
+            <span>Bluetooth, CarPlay, Android Auto &amp; lock-screen controls ready</span>
           </div>
         </div>
 

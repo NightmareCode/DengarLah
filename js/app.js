@@ -229,9 +229,9 @@ function scheduleUpcomingPrefetch() {
       const t1 = state.queue[next1Idx];
       const url1 = await prefetchTrackAudio(t1);
       if (url1) {
-        state.preloadedNext = { idx: next1Idx, track: t1, url: url1, srcType: getTrackSourceType(t1), revokeOnSwap: false };
+        state.preloadedNext = { idx: next1Idx, track: t1, url: url1, srcType: getTrackSourceType(t1), revokeOnSwap: false, fromMemory: true };
       }
-      // Also pre-buffer the track after next for rapid skipping
+      // Also pre-buffer track after next + previous track for instant Bluetooth/CarPlay skip
       const next2Idx = (next1Idx + 1 < state.queue.length)
         ? next1Idx + 1
         : (state.repeat === 'all' ? 0 : -1);
@@ -239,7 +239,32 @@ function scheduleUpcomingPrefetch() {
         prefetchTrackAudio(state.queue[next2Idx]);
       }
     }
+    const prevIdx = peekPrevQueueIndex();
+    if (prevIdx >= 0 && state.queue[prevIdx]) {
+      prefetchTrackAudio(state.queue[prevIdx]);
+    }
   }, 1200);
+}
+
+// Synchronous fast-path resolution for Bluetooth/CarPlay/Lock-screen controls (avoids async microtask drop on iOS)
+function resolveTrackUrlSync(track) {
+  const srcType = getTrackSourceType(track);
+  if (srcType === 'local') {
+    const entry = state.sessionFiles.get(track.filename);
+    if (!entry.objectUrl) entry.objectUrl = URL.createObjectURL(entry.file);
+    return { url: entry.objectUrl, srcType: 'local', revokeOnSwap: false, fromMemory: true };
+  }
+  if (srcType === 'gdrive' || srcType === 'stream') {
+    const cachedUrl = getMemoryCachedUrl(track.filename);
+    if (cachedUrl) {
+      return { url: cachedUrl, srcType, revokeOnSwap: false, fromMemory: true };
+    }
+    const remoteUrl = srcType === 'gdrive'
+      ? buildGdriveUrl(state.gdriveFiles.get(track.filename))
+      : buildStreamUrl(track);
+    return { url: remoteUrl, srcType, revokeOnSwap: false, fromMemory: false };
+  }
+  return null;
 }
 
 async function resolveTrackUrl(track) {
@@ -359,24 +384,38 @@ async function syncGoogleDriveFolder(folderId, apiKey, { silent = false } = {}) 
   return { ok: true, count: matched + added };
 }
 
-// ---------------- MEDIA SESSION API (LOCK-SCREEN & BACKGROUND) ----------------
+// ---------------- MEDIA SESSION API (BLUETOOTH, CARPLAY, ANDROID AUTO & LOCK-SCREEN) ----------------
+function buildMediaArtwork(track) {
+  const fallback512 = new URL('./icons/icon-512.png', window.location.href).href;
+  const fallback192 = new URL('./icons/icon-192.png', window.location.href).href;
+  if (track && track.artwork) {
+    const isPng = /\.png(\?|$)/i.test(track.artwork);
+    const mime = isPng ? 'image/png' : 'image/jpeg';
+    return [
+      { src: track.artwork, sizes: '480x360', type: mime },
+      { src: fallback512, sizes: '512x512', type: 'image/png' }
+    ];
+  }
+  return [
+    { src: fallback192, sizes: '192x192', type: 'image/png' },
+    { src: fallback512, sizes: '512x512', type: 'image/png' }
+  ];
+}
+
 function updateMediaSession(track) {
   if (!('mediaSession' in navigator) || !track) return;
-  const artUrl = track.artwork || new URL('./icons/icon-512.png', window.location.href).href;
   try {
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: track.title,
-      artist: track.artist,
+      title: track.title || 'Unknown Title',
+      artist: track.artist || 'Unknown Artist',
       album: 'Rap Baru • DengarLah',
-      artwork: [
-        { src: artUrl, sizes: '96x96', type: 'image/jpeg' },
-        { src: artUrl, sizes: '192x192', type: 'image/jpeg' },
-        { src: artUrl, sizes: '512x512', type: 'image/jpeg' }
-      ]
+      artwork: buildMediaArtwork(track)
     });
   } catch {
     // Fallback if MediaMetadata fails on older browsers
   }
+  // Re-bind handlers on track update so iOS Safari / CarPlay / Bluetooth AVRCP always retain Prev/Next
+  setupMediaSessionHandlers();
   syncMediaSessionPlayback();
 }
 
@@ -410,26 +449,23 @@ function setupMediaSessionHandlers() {
   bind('pause', () => pausePlayback());
   bind('previoustrack', () => playPrevious());
   bind('nexttrack', () => playNext(false));
-  bind('seekbackward', (details) => {
-    const offset = (details && details.seekOffset) || 10;
-    audio.currentTime = Math.max(0, audio.currentTime - offset);
-    syncMediaSessionPosition();
-  });
-  bind('seekforward', (details) => {
-    const offset = (details && details.seekOffset) || 10;
-    const dur = Number.isFinite(audio.duration) ? audio.duration : audio.currentTime + offset;
-    audio.currentTime = Math.min(dur, audio.currentTime + offset);
-    syncMediaSessionPosition();
-  });
+  // Explicitly clear seekbackward/seekforward so iOS CarPlay & AirPods show Next/Prev Track instead of ±10s podcast buttons
+  bind('seekbackward', null);
+  bind('seekforward', null);
   bind('seekto', (details) => {
     if (details && Number.isFinite(details.seekTime)) {
-      audio.currentTime = details.seekTime;
+      if (details.fastSeek && typeof audio.fastSeek === 'function') {
+        audio.fastSeek(details.seekTime);
+      } else {
+        audio.currentTime = details.seekTime;
+      }
       syncMediaSessionPosition();
     }
   });
   bind('stop', () => {
     pausePlayback();
     audio.currentTime = 0;
+    syncMediaSessionPosition();
   });
 }
 
@@ -466,13 +502,21 @@ function rebuildQueue(anchorTrack = null) {
   preResolveNextTrack();
 }
 
-function peekNextQueueIndex() {
+function peekNextQueueIndex(forceAdvance = false) {
   if (!state.queue.length) return -1;
-  if (state.repeat === 'one') return state.queuePos;
+  if (!forceAdvance && state.repeat === 'one') return state.queuePos;
   const next = state.queuePos + 1;
   if (next < state.queue.length) return next;
-  if (state.repeat === 'all') return 0;
+  if (state.repeat === 'all' || forceAdvance) return 0;
   return -1;
+}
+
+function peekPrevQueueIndex() {
+  if (!state.queue.length) return -1;
+  const prev = state.queuePos - 1;
+  if (prev >= 0) return prev;
+  if (state.repeat === 'all') return state.queue.length - 1;
+  return 0;
 }
 
 // Pre-resolving next track ensures 100% synchronous src swap inside `ended` for iOS Safari lock-screen playback!
@@ -492,12 +536,12 @@ async function preResolveNextTrack() {
 }
 
 // ---------------- PLAYBACK CORE ----------------
-async function playTrack(track, { fromQueueIdx = null, autoPlay = true } = {}) {
+function playTrack(track, { fromQueueIdx = null, autoPlay = true } = {}) {
   if (!track) return;
   const srcType = getTrackSourceType(track);
   if (srcType === 'none') {
-    openSourcesModal('stream');
-    showToast('Connect a Stream URL or load your MP3 files first.');
+    openSourcesModal('gdrive');
+    showToast('Connect Google Drive, a Stream URL, or load your MP3 files first.');
     return;
   }
 
@@ -512,13 +556,21 @@ async function playTrack(track, { fromQueueIdx = null, autoPlay = true } = {}) {
     }
   }
 
-  const resolved = await resolveTrackUrl(track);
-  if (!resolved) {
-    showToast(`Could not load "${track.title}"`);
+  // Synchronous fast-path keeps iOS/CarPlay/Bluetooth hardware triggers inside the user/media gesture
+  const syncResolved = resolveTrackUrlSync(track);
+  if (syncResolved) {
+    applyResolvedPlayback(track, syncResolved, autoPlay);
     return;
   }
 
-  applyResolvedPlayback(track, resolved, autoPlay);
+  // Async fallback only needed for IndexedDB offline cache
+  resolveTrackUrl(track).then((resolved) => {
+    if (!resolved) {
+      showToast(`Could not load "${track.title}"`);
+      return;
+    }
+    applyResolvedPlayback(track, resolved, autoPlay);
+  });
 }
 
 function setBuffering(flag) {
@@ -617,7 +669,7 @@ function playNext(fromEnded = false) {
     return;
   }
 
-  const nextIdx = peekNextQueueIndex();
+  const nextIdx = peekNextQueueIndex(!fromEnded);
   if (nextIdx < 0) {
     pausePlayback();
     return;
@@ -633,8 +685,8 @@ function playPrevious() {
     return;
   }
   if (!state.queue.length) return;
-  let prevIdx = state.queuePos - 1;
-  if (prevIdx < 0) prevIdx = state.repeat === 'all' ? state.queue.length - 1 : 0;
+  const prevIdx = peekPrevQueueIndex();
+  if (prevIdx < 0) return;
   state.queuePos = prevIdx;
   playTrack(state.queue[prevIdx], { fromQueueIdx: prevIdx, autoPlay: true });
 }
@@ -1051,6 +1103,21 @@ audio.addEventListener('loadedmetadata', () => {
   }
 });
 
+audio.addEventListener('durationchange', () => {
+  if (Number.isFinite(audio.duration) && audio.duration > 0) {
+    els.timeDuration.textContent = formatTime(audio.duration);
+    syncMediaSessionPosition();
+  }
+});
+
+audio.addEventListener('seeked', () => {
+  syncMediaSessionPosition();
+});
+
+audio.addEventListener('ratechange', () => {
+  syncMediaSessionPosition();
+});
+
 audio.addEventListener('error', () => {
   if (!state.currentTrack) return;
   state.consecutiveErrors++;
@@ -1340,7 +1407,12 @@ async function init() {
   if (Array.isArray(saved.favorites)) state.favorites = new Set(saved.favorites);
   if (typeof saved.shuffle === 'boolean') state.shuffle = saved.shuffle;
   if (saved.repeat) state.repeat = saved.repeat;
-  if (typeof saved.volume === 'number') {
+  const isCoarseTouch = window.matchMedia && window.matchMedia('(max-width: 919px) and (pointer: coarse)').matches;
+  if (isCoarseTouch) {
+    // Keep software volume at 100% on mobile so hardware / Bluetooth / CarPlay volume buttons have full range
+    audio.volume = 1;
+    els.volumeSlider.value = 1;
+  } else if (typeof saved.volume === 'number') {
     audio.volume = saved.volume;
     els.volumeSlider.value = saved.volume;
   }
