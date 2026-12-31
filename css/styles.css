@@ -808,6 +808,28 @@ html, body {
 .play-fab:active { transform: scale(0.94); }
 .play-fab svg { width: 28px; height: 28px; }
 
+.play-fab.buffering,
+.mini-play-btn.buffering {
+  position: relative;
+}
+
+.play-fab.buffering::after,
+.mini-play-btn.buffering::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 2.5px solid transparent;
+  border-top-color: #38bdf8;
+  border-right-color: #ff5f6d;
+  animation: spinRing 0.75s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes spinRing {
+  to { transform: rotate(360deg); }
+}
+
 .transport-nav svg { width: 26px; height: 26px; }
 
 .toggle-btn { color: var(--text-muted); }

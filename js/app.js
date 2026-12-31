@@ -33,8 +33,12 @@ const state = {
   gdriveFiles: new Map(),    // filename -> Google Drive fileId
   sessionFiles: new Map(),   // filename -> { file, objectUrl }
   offlineKeys: new Set(),    // filename keys stored in IndexedDB
-  preloadedNext: null,       // { track, url, revokeAfter } for seamless iOS background auto-advance
+  memoryCache: new Map(),    // filename -> { url, size, at } (LRU pre-buffered audio blobs)
+  inflightFetch: new Map(),  // filename -> Promise<string|null>
+  preloadedNext: null,       // { track, url, revokeOnSwap } for seamless iOS background auto-advance
   currentObjectUrl: null,
+  isBuffering: false,
+  prefetchTimer: null,
   sleepTimerId: null,
   sleepEndOfTrack: false,
   consecutiveErrors: 0,
@@ -151,6 +155,93 @@ function buildGdriveUrl(fileId) {
   return `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&key=${encodeURIComponent(state.gdriveApiKey)}`;
 }
 
+const MAX_MEMORY_CACHE_TRACKS = 8;
+
+function getMemoryCachedUrl(filename) {
+  const hit = state.memoryCache.get(filename);
+  if (!hit) return null;
+  // Refresh LRU order
+  state.memoryCache.delete(filename);
+  state.memoryCache.set(filename, hit);
+  return hit.url;
+}
+
+function putMemoryCachedUrl(filename, blob) {
+  if (state.memoryCache.has(filename)) return state.memoryCache.get(filename).url;
+  const url = URL.createObjectURL(blob);
+  state.memoryCache.set(filename, { url, size: blob.size || 0, at: Date.now() });
+  while (state.memoryCache.size > MAX_MEMORY_CACHE_TRACKS) {
+    const oldestKey = state.memoryCache.keys().next().value;
+    if (state.currentTrack && oldestKey === state.currentTrack.filename) {
+      // Keep currently playing track; move it to newest
+      const cur = state.memoryCache.get(oldestKey);
+      state.memoryCache.delete(oldestKey);
+      state.memoryCache.set(oldestKey, cur);
+      continue;
+    }
+    const evicted = state.memoryCache.get(oldestKey);
+    state.memoryCache.delete(oldestKey);
+    if (evicted && evicted.url) URL.revokeObjectURL(evicted.url);
+  }
+  return url;
+}
+
+async function prefetchTrackAudio(track) {
+  if (!track) return null;
+  const srcType = getTrackSourceType(track);
+  if (srcType !== 'gdrive' && srcType !== 'stream') return null;
+
+  const existing = getMemoryCachedUrl(track.filename);
+  if (existing) return existing;
+
+  if (state.inflightFetch.has(track.filename)) {
+    return state.inflightFetch.get(track.filename);
+  }
+
+  const remoteUrl = srcType === 'gdrive'
+    ? buildGdriveUrl(state.gdriveFiles.get(track.filename))
+    : buildStreamUrl(track);
+
+  const p = fetch(remoteUrl, { mode: 'cors' })
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.blob();
+    })
+    .then((blob) => {
+      if (!blob || blob.size < 1024) return null;
+      return putMemoryCachedUrl(track.filename, blob);
+    })
+    .catch(() => null)
+    .finally(() => {
+      state.inflightFetch.delete(track.filename);
+    });
+
+  state.inflightFetch.set(track.filename, p);
+  return p;
+}
+
+function scheduleUpcomingPrefetch() {
+  clearTimeout(state.prefetchTimer);
+  // Wait briefly so current track gets 100% of initial bandwidth
+  state.prefetchTimer = setTimeout(async () => {
+    const next1Idx = peekNextQueueIndex();
+    if (next1Idx >= 0 && state.queue[next1Idx]) {
+      const t1 = state.queue[next1Idx];
+      const url1 = await prefetchTrackAudio(t1);
+      if (url1) {
+        state.preloadedNext = { idx: next1Idx, track: t1, url: url1, srcType: getTrackSourceType(t1), revokeOnSwap: false };
+      }
+      // Also pre-buffer the track after next for rapid skipping
+      const next2Idx = (next1Idx + 1 < state.queue.length)
+        ? next1Idx + 1
+        : (state.repeat === 'all' ? 0 : -1);
+      if (next2Idx >= 0 && next2Idx !== next1Idx && state.queue[next2Idx]) {
+        prefetchTrackAudio(state.queue[next2Idx]);
+      }
+    }
+  }, 1200);
+}
+
 async function resolveTrackUrl(track) {
   const srcType = getTrackSourceType(track);
   if (srcType === 'local') {
@@ -164,12 +255,15 @@ async function resolveTrackUrl(track) {
       return { url: URL.createObjectURL(record.blob), srcType: 'offline', revokeOnSwap: true };
     }
   }
-  if (srcType === 'gdrive') {
-    const fileId = state.gdriveFiles.get(track.filename);
-    if (fileId) return { url: buildGdriveUrl(fileId), srcType: 'gdrive', revokeOnSwap: false };
-  }
-  if (srcType === 'stream') {
-    return { url: buildStreamUrl(track), srcType: 'stream', revokeOnSwap: false };
+  if (srcType === 'gdrive' || srcType === 'stream') {
+    const cachedUrl = getMemoryCachedUrl(track.filename);
+    if (cachedUrl) {
+      return { url: cachedUrl, srcType, revokeOnSwap: false, fromMemory: true };
+    }
+    const remoteUrl = srcType === 'gdrive'
+      ? buildGdriveUrl(state.gdriveFiles.get(track.filename))
+      : buildStreamUrl(track);
+    return { url: remoteUrl, srcType, revokeOnSwap: false };
   }
   return null;
 }
@@ -427,6 +521,12 @@ async function playTrack(track, { fromQueueIdx = null, autoPlay = true } = {}) {
   applyResolvedPlayback(track, resolved, autoPlay);
 }
 
+function setBuffering(flag) {
+  state.isBuffering = flag;
+  els.btnPlayPause.classList.toggle('buffering', flag);
+  els.miniPlayPause.classList.toggle('buffering', flag);
+}
+
 function applyResolvedPlayback(track, resolved, autoPlay = true) {
   if (state.currentObjectUrl) {
     URL.revokeObjectURL(state.currentObjectUrl);
@@ -437,8 +537,8 @@ function applyResolvedPlayback(track, resolved, autoPlay = true) {
   }
 
   state.currentTrack = track;
+  setBuffering(autoPlay && !resolved.fromMemory && resolved.srcType !== 'local' && resolved.srcType !== 'offline');
   audio.src = resolved.url;
-  audio.load();
 
   updateNowPlayingUI(track, resolved.srcType);
   updateMediaSession(track);
@@ -451,14 +551,20 @@ function applyResolvedPlayback(track, resolved, autoPlay = true) {
     if (p && typeof p.then === 'function') {
       p.then(() => {
         state.consecutiveErrors = 0;
+        setBuffering(false);
         preResolveNextTrack();
+        scheduleUpcomingPrefetch();
+        // Also cache current track in background so clicking Previous later is instant
+        if (!resolved.fromMemory) prefetchTrackAudio(track);
       }).catch((err) => {
+        setBuffering(false);
         if (err && err.name === 'NotAllowedError') {
           showToast('Tap Play to start audio');
         }
       });
     }
   } else {
+    setBuffering(false);
     preResolveNextTrack();
   }
 }
@@ -683,6 +789,13 @@ function renderTrackList() {
     row.querySelector('.track-title').textContent = track.title;
     row.querySelector('.track-artist-name').textContent = track.artist;
 
+    row.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'mouse' || e.target.closest('.row-fav')) return;
+      if (getTrackSourceType(track) === 'gdrive' || getTrackSourceType(track) === 'stream') {
+        prefetchTrackAudio(track);
+      }
+    }, { passive: true });
+
     row.addEventListener('click', (e) => {
       if (e.target.closest('.row-fav')) {
         e.stopPropagation();
@@ -894,8 +1007,21 @@ audio.addEventListener('play', () => {
   syncMediaSessionPosition();
 });
 
+audio.addEventListener('playing', () => {
+  setBuffering(false);
+});
+
+audio.addEventListener('waiting', () => {
+  if (!audio.paused) setBuffering(true);
+});
+
+audio.addEventListener('canplay', () => {
+  setBuffering(false);
+});
+
 audio.addEventListener('pause', () => {
   state.isPlaying = false;
+  setBuffering(false);
   updatePlayIcons();
   syncMediaSessionPlayback();
   syncMediaSessionPosition();
