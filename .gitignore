@@ -1,0 +1,8 @@
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.ogg
+*.webm
+.DS_Store
+Thumbs.db
